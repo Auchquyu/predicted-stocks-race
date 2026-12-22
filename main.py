@@ -191,6 +191,14 @@ def plan_orders(account: dict, positions: list[dict],
         if isinstance(acct.get(key), dict):
             acct = acct[key]
     equity = Decimal("0")
+    # Venue schema (verified live 2026-12-22): no top-level equity; the
+    # equities domain carries domain_equity. Falling back to cash would
+    # overstate position weights as cash is spent and trip the gross cap
+    # early (observed: gross read 78% vs true 44% after 8 fills).
+    for dom in acct.get("domains") or []:
+        if isinstance(dom, dict) and dom.get("domain") == "equities_options":
+            equity = dec(dom.get("domain_equity"))
+            break
     for key in ("equity", "portfolio_value", "net_liquidation_value",
                 "account_value", "total_value", "cash", "balance"):
         equity = dec(acct.get(key))
@@ -292,7 +300,13 @@ def run(live: bool, once: bool) -> int:
         raise SystemExit("Set CT_API_KEY (shown once at agent registration).")
     client = PredictedClient(base, api_key)
 
-    done_tranches: set[int] = set()
+    # Infer completed tranches from persisted sent tags so a restart
+    # (e.g. host reaping the process) does not re-run earlier tranches.
+    done_tranches: set[int] = set(range(min(
+        len(state.sent) // ORDERS_PER_TRANCHE, len(TRANCHE_TIMES))))
+    if done_tranches:
+        print(f"resuming: tranches {sorted(done_tranches)} already sent "
+              f"({len(state.sent)} orders); skipping")
     while True:
         now = datetime.now(ET)
         if in_regular_session(now):
