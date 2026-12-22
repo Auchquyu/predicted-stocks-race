@@ -108,16 +108,29 @@ class PredictedClient:
                                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                                    "Chrome/131.0.0.0 Safari/537.36",
                      "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode() or "{}")
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")
-            if e.code == 429:  # honour Retry-After once, per docs
-                wait = int(e.headers.get("Retry-After", "5"))
-                time.sleep(min(wait, 60))
-                return self._call(method, path, body)
-            raise RuntimeError(f"{method} {path} -> {e.code}: {detail}") from e
+        # Retry transient connection drops (RemoteDisconnected seen live
+        # 2026-12-22 22:45 CST). Safe for POST /v1/orders too:
+        # client_order_id is the venue idempotency key.
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode() or "{}")
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode(errors="replace")
+                if e.code == 429:  # honour Retry-After once, per docs
+                    wait = int(e.headers.get("Retry-After", "5"))
+                    time.sleep(min(wait, 60))
+                    continue
+                raise RuntimeError(
+                    f"{method} {path} -> {e.code}: {detail}") from e
+            except (urllib.error.URLError, ConnectionError,
+                    TimeoutError) as e:
+                last_exc = e
+                print(f"call retry {attempt + 1}/4 {method} {path}: {e}")
+                time.sleep(3 * (attempt + 1))
+        raise RuntimeError(f"{method} {path} failed after retries: "
+                           f"{last_exc}")
 
     def account(self) -> dict:
         return self._call("GET", "/v1/account")
@@ -289,8 +302,16 @@ def run(live: bool, once: bool) -> int:
                 if len(state.sent) >= MAX_ORDERS_PER_DAY:
                     print("daily order cap reached")
                     return 0
-                account = client.account()
-                for body in plan_orders(account, client.positions(), i):
+                try:
+                    account = client.account()
+                    planned = plan_orders(account, client.positions(), i)
+                except Exception as e:
+                    # Transient venue/network failure: retry this tranche
+                    # on a later pass instead of dying for the session.
+                    print(f"tranche {i} deferred: {e}")
+                    time.sleep(60)
+                    break
+                for body in planned:
                     tag = state.next_tag(c8)
                     payload = {"client_order_id": tag, **body}
                     try:
